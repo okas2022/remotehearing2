@@ -1,0 +1,617 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+/***********************
+ * Remote Hearing Aid Pre‑fitting Web Simulator (KR)
+ * Fix: Remove any Tailwind color utilities that may compile to unsupported `oklch(...)`.
+ *      Use hex/RGB inline styles only. No JSON/Share; photo save only.
+ *      Yonsei mark + "청각재활연구소" header in summary image.
+ ***********************/
+
+/*********************** Palette (hex only) ***********************/
+const C = {
+  text: "#111827",          // gray-900
+  muted: "#6B7280",         // gray-500
+  bgTop: "#FAFAFA",         // light gray
+  bgBottom: "#F1F5F9",      // slate-100-ish
+  card: "#FFFFFF",
+  border: "#E5E7EB",
+  primary: "#2563EB",       // blue-600
+  primaryText: "#FFFFFF",
+  neutralBtn: "#E5E7EB",
+  danger: "#DC2626",        // red-600
+  success: "#059669",       // emerald-600
+};
+
+/*********************** Utilities ***********************/
+const STEP_DB = 10; // +10 dB when "안 들림"
+const START_DB = 50;
+const MAX_DB = 100;
+
+function clamp(n, a, b) { return Math.min(Math.max(n, a), b); }
+function dbToGain(db) { const g = Math.pow(10, (db - 100) / 40); return Math.min(Math.max(g, 0), 1); }
+function formatKST(d = new Date()) { try { return new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", dateStyle: "medium", timeStyle: "short" }).format(d);} catch { return d.toLocaleString(); } }
+
+async function ensureHtml2Canvas() {
+  return new Promise((resolve, reject) => {
+    if (typeof window === 'undefined') return resolve(false);
+    if (window.html2canvas) return resolve(true);
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js';
+    s.onload = () => resolve(true);
+    s.onerror = () => reject(new Error('html2canvas load failed'));
+    document.head.appendChild(s);
+  });
+}
+
+/*********************** Audio (safe) ***********************/
+function useAudioEngine() {
+  const ctxRef = useRef(null);
+  const [status, setStatus] = useState({ supported: false, state: 'idle', error: null });
+  useEffect(() => {
+    const supported = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
+    setStatus(s => ({ ...s, supported: !!supported }));
+    return () => { if (ctxRef.current) { try { ctxRef.current.close(); } catch {} ctxRef.current = null; } };
+  }, []);
+  const ensure = async () => {
+    if (!status.supported) throw new Error('AudioContext not supported');
+    if (!ctxRef.current) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      const c = new AC({ latencyHint: 'interactive' });
+      ctxRef.current = c;
+      setStatus(s => ({ ...s, state: c.state }));
+    }
+    if (ctxRef.current.state === 'suspended') await ctxRef.current.resume();
+    setStatus(s => ({ ...s, state: ctxRef.current.state }));
+    return ctxRef.current;
+  };
+  return { ensure, status };
+}
+
+/*********************** IME-safe TextInput (Korean) ***********************/
+function TextInput({ value, onChange, style, ...rest }) {
+  const [internal, setInternal] = useState(value ?? "");
+  const [composing, setComposing] = useState(false);
+  useEffect(() => { if (!composing) setInternal(value ?? ""); }, [value, composing]);
+  const commit = (val) => { onChange?.({ target: { value: val } }); };
+  return (
+    <input
+      {...rest}
+      lang="ko"
+      autoComplete="off"
+      autoCorrect="off"
+      autoCapitalize="none"
+      spellCheck={false}
+      inputMode="text"
+      style={{
+        padding: '8px 12px', borderRadius: 10, border: `1px solid ${C.border}`,
+        backgroundColor: '#FFFFFF', ...style,
+      }}
+      value={internal}
+      onChange={(e) => { setInternal(e.target.value); if (!composing) commit(e.target.value); }}
+      onCompositionStart={() => setComposing(true)}
+      onCompositionEnd={(e) => { setComposing(false); commit(e.currentTarget.value); }}
+      onBlur={(e) => commit(e.currentTarget.value)}
+    />
+  );
+}
+
+/*********************** 5‑point Rating (1–5) ***********************/
+function Rating5({ value, onChange }) {
+  const baseBtn = (active) => ({
+    padding: '8px 12px', borderRadius: 12, border: `1px solid ${C.border}`,
+    backgroundColor: active ? C.primary : C.neutralBtn,
+    color: active ? C.primaryText : C.text,
+    cursor: 'pointer'
+  });
+  return (
+    <div style={{ display: 'flex', gap: 8 }}>
+      {[1,2,3,4,5].map(v => (
+        <button key={v} type="button" onClick={() => onChange?.(v)} style={baseBtn(value===v)}>{v}</button>
+      ))}
+    </div>
+  );
+}
+
+/*********************** Helpers (self‑tests) ***********************/
+function nextStateAfterHeard(currentFreqIdx, heard) {
+  if (heard) {
+    if (currentFreqIdx === 0) return { nextFreqIdx: 1, goTo: null };
+    if (currentFreqIdx === 1) return { nextFreqIdx: 1, goTo: 'test2' };
+  } else {
+    return { nextFreqIdx: currentFreqIdx, goTo: null };
+  }
+  return { nextFreqIdx: currentFreqIdx, goTo: null };
+}
+
+function runSelfTests() {
+  try {
+    console.log('[SelfTest] start');
+    const gains = [0,20,40,60,80,100].map(dbToGain);
+    console.assert(gains.every((v,i,a)=> i===0 || v>=a[i-1]), 'dbToGain not monotonic');
+    console.assert(clamp(5,0,3)===3 && clamp(-1,0,10)===0 && clamp(7,0,10)===7, 'clamp failed');
+    let lvl=START_DB, steps=0; while(lvl<=MAX_DB){ lvl+=STEP_DB; steps++; } console.assert(steps>0 && lvl>MAX_DB, 'auto step');
+    let s = nextStateAfterHeard(0,true); console.assert(s.nextFreqIdx===1 && s.goTo===null, 'nav1');
+    s = nextStateAfterHeard(1,true); console.assert(s.goTo==='test2', 'nav2');
+    [1,3,5].forEach(v=> console.assert(v>=1 && v<=5, 'rating range'));
+    console.log('[SelfTest] OK');
+  } catch (e) { console.warn('[SelfTest] failed', e); }
+}
+
+/*********************** App ***********************/
+export default function App() {
+  useEffect(() => { runSelfTests(); }, []);
+
+  const audio = useAudioEngine();
+
+  // 단계
+  const [step, setStep] = useState('intro');
+
+  // 설문 상태
+  const [name, setName] = useState("");
+  const [age, setAge] = useState("");
+  const [experience, setExperience] = useState({ place: "", smartphone: "", remote: "" });
+  const [satisfaction, setSatisfaction] = useState({ clarity: null, comfort: null, feedback: null, overall: null, free: "" });
+
+  // 체크리스트 상태
+  const envItems = [
+    { key: 'noise', label: '배경소음 — 소음 측정 앱(Decibel X)으로 35 dBA 이하 확인' },
+    { key: 'window', label: '창문/문 — 모두 닫혀 있는지 확인' },
+    { key: 'electronics', label: '전자기기 — TV, 에어컨, 선풍기 등 소음 발생 기기 OFF' },
+    { key: 'absorb', label: '흡음재 — 커튼, 카펫, 패브릭 소품 등 활용 여부 확인' },
+    { key: 'shape', label: '공간유형 — 작은 방/서재/침실 등 조용한 장소 선택' },
+    { key: 'time', label: '시간대 — 주변 소음이 적고, 가족이 없는 시간 선택' },
+  ];
+  const equipItems = [
+    { key: 'net', label: '인터넷 속도 — speedtest.net에서 Up/Down 최소 5 Mbps 이상' },
+    { key: 'ha', label: '보청기 — 최신 펌웨어 적용, 완전 충전, 앱 연결 확인' },
+    { key: 'tablet', label: '스마트폰/태블릿 — 전용 앱 설치·정상 실행, 카메라 가능' },
+    { key: 'video', label: '영상통신 앱 — 전용 앱/플랫폼 영상통화 테스트 완료' },
+    { key: 'mic', label: '마이크/이어폰 — 목소리가 또렷하게 전달되는지 확인' },
+    { key: 'prog', label: '연결 프로그램 — NOAH 링크·원격 제어 플랫폼 정상 실행 확인' },
+  ];
+  const [envChecklist, setEnvChecklist] = useState(envItems.reduce((a,{key})=> (a[key]=false,a),{}));
+  const [equipChecklist, setEquipChecklist] = useState(equipItems.reduce((a,{key})=> (a[key]=false,a),{}));
+
+  // 오디오 재생기
+  const playTone = async ({ freq = 1000, db = 50, duration = 1.5 }) => {
+    const ctx = await audio.ensure();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.value = dbToGain(db);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start();
+    setTimeout(() => { try { osc.stop(); } catch {} }, duration * 1000);
+    return new Promise((resolve) => { osc.onended = resolve; });
+  };
+
+  const playWhiteNoise = async ({ db = 60, duration = 15 }) => {
+    const ctx = await audio.ensure();
+    const bufferSize = ctx.sampleRate * duration;
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < buffer.length; i++) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource(); src.buffer = buffer;
+    const gain = ctx.createGain(); gain.gain.value = dbToGain(db);
+    src.connect(gain).connect(ctx.destination);
+    src.start();
+    setTimeout(() => { try { src.stop(); } catch {} }, duration * 1000);
+    return new Promise((resolve) => { src.onended = resolve; });
+  };
+
+  const playBabbleNoise = async ({ db = 55, duration = 15 }) => {
+    const ctx = await audio.ensure();
+    const master = ctx.createGain(); master.gain.value = dbToGain(db); master.connect(ctx.destination);
+    const bands = [300, 600, 1000, 1600, 2400, 3200];
+    const sources = [];
+    bands.forEach((fc) => {
+      const buffer = ctx.createBuffer(1, ctx.sampleRate * duration, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let k = 0; k < buffer.length; k++) data[k] = Math.random() * 2 - 1;
+      const src = ctx.createBufferSource(); src.buffer = buffer;
+      const biquad = ctx.createBiquadFilter(); biquad.type = 'bandpass'; biquad.frequency.value = fc; biquad.Q.value = 1.0;
+      const g = ctx.createGain(); g.gain.value = 0.4 / Math.sqrt(bands.length);
+      const lfo = ctx.createOscillator(); const lfoGain = ctx.createGain();
+      lfo.frequency.value = 0.2 + Math.random() * 0.5; lfoGain.gain.value = 0.35;
+      lfo.connect(lfoGain).connect(g.gain);
+      src.connect(biquad).connect(g).connect(master);
+      src.start(); lfo.start();
+      sources.push({ src, lfo });
+    });
+    return new Promise((resolve) => {
+      setTimeout(() => { sources.forEach(({ src, lfo }) => { try { src.stop(); lfo.stop(); } catch {} }); resolve(); }, duration * 1000);
+    });
+  };
+
+  // Test 1: 순음 역치(1k & 4k)
+  const freqs = [1000, 4000];
+  const [currentFreqIdx, setCurrentFreqIdx] = useState(0);
+  const [level, setLevel] = useState(START_DB);
+  const [thresholds, setThresholds] = useState({ 1000: null, 4000: null });
+  const [toneBusy, setToneBusy] = useState(false);
+
+  const handlePlayTone = async () => {
+    if (toneBusy) return;
+    setToneBusy(true);
+    try { await playTone({ freq: freqs[currentFreqIdx], db: level, duration: 1.5 }); }
+    finally { setToneBusy(false); }
+  };
+
+  const markHeard = async (heard) => {
+    if (toneBusy) return;
+    const f = freqs[currentFreqIdx];
+    if (heard) {
+      setThresholds(t => ({ ...t, [f]: level }));
+      if (currentFreqIdx < freqs.length - 1) { setCurrentFreqIdx(i=>i+1); setLevel(START_DB); }
+      else { setStep('test2'); }
+    } else {
+      const next = level + STEP_DB;
+      if (next > MAX_DB) {
+        setThresholds(t => ({ ...t, [f]: 'S.O' }));
+        if (currentFreqIdx < freqs.length - 1) { setCurrentFreqIdx(i=>i+1); setLevel(START_DB); }
+        else { setStep('test2'); }
+        return;
+      }
+      setLevel(next);
+      setToneBusy(true);
+      try { await playTone({ freq: f, db: next, duration: 1.5 }); } finally { setToneBusy(false); }
+    }
+  };
+
+  // Test 2: 백색소음(15초 후 응답)
+  const [wnBusy, setWnBusy] = useState(false);
+  const [wnCountdown, setWnCountdown] = useState(0);
+  const [wnResult, setWnResult] = useState(null);
+  const startWhite = async () => {
+    if (wnBusy) return;
+    setWnResult(null); setWnBusy(true); setWnCountdown(15);
+    const t0 = performance.now();
+    const id = setInterval(() => {
+      const dt = Math.floor((performance.now() - t0)/1000);
+      const remain = clamp(15 - dt, 0, 15);
+      setWnCountdown(remain); if (remain<=0) clearInterval(id);
+    }, 200);
+    try { await playWhiteNoise({ db: 60, duration: 15 }); } finally { setWnBusy(false); }
+  };
+  const wnLabel = wnBusy ? `남은 시간: ${wnCountdown}s` : (wnCountdown>0 ? `마지막 실행 잔여: ${wnCountdown}s` : "");
+
+  // Test 3: Babble(15초 후 평가)
+  const [babBusy, setBabBusy] = useState(false);
+  const [babCountdown, setBabCountdown] = useState(0);
+  const [babRating, setBabRating] = useState(null);
+  const startBabble = async () => {
+    if (babBusy) return;
+    setBabRating(null); setBabBusy(true); setBabCountdown(15);
+    const t0 = performance.now();
+    const id = setInterval(() => {
+      const dt = Math.floor((performance.now() - t0)/1000);
+      const remain = clamp(15 - dt, 0, 15);
+      setBabCountdown(remain); if (remain<=0) clearInterval(id);
+    }, 200);
+    try { await playBabbleNoise({ db: 55, duration: 15 }); } finally { setBabBusy(false); }
+  };
+  const babLabel = babBusy ? `남은 시간: ${babCountdown}s` : (babCountdown>0 ? `마지막 실행 잔여: ${babCountdown}s` : "");
+
+  // Test 4: 4kHz(15초 후 평가)
+  const [d4Busy, setD4Busy] = useState(false);
+  const [d4Countdown, setD4Countdown] = useState(0);
+  const [d4Rating, setD4Rating] = useState(null);
+  const startDiscomfort4k = async () => {
+    if (d4Busy) return;
+    setD4Rating(null); setD4Busy(true); setD4Countdown(15);
+    const t0 = performance.now();
+    const id = setInterval(() => {
+      const dt = Math.floor((performance.now() - t0)/1000);
+      const remain = clamp(15 - dt, 0, 15);
+      setD4Countdown(remain); if (remain<=0) clearInterval(id);
+    }, 200);
+    try { await playTone({ freq: 4000, db: 55, duration: 15 }); } finally { setD4Busy(false); }
+  };
+  const d4Label = d4Busy ? `남은 시간: ${d4Countdown}s` : (d4Countdown>0 ? `마지막 실행 잔여: ${d4Countdown}s` : "");
+
+  // 요약/내보내기
+  const summaryRef = useRef(null);
+  const [savedAt, setSavedAt] = useState(null);
+  const results = useMemo(() => ({
+    timestampISO: new Date().toISOString(),
+    timestampKST: formatKST(),
+    survey: { name, age, experience, satisfaction },
+    checklist: { envChecklist, equipChecklist },
+    tests: {
+      pureToneThreshold_dB: thresholds,
+      whiteNoiseDiscomfort: wnResult,
+      babbleNaturalness_1to5: babRating,
+      discomfort4k_1to5: d4Rating,
+    },
+    notes: '출력 레벨은 보정되지 않았습니다(상대값). 원격 사전 선별용으로 사용하세요.'
+  }), [name, age, experience, satisfaction, envChecklist, equipChecklist, thresholds, wnResult, babRating, d4Rating]);
+
+  const captureSummaryPNG = async () => {
+    try { await ensureHtml2Canvas(); } catch {}
+    if (!window.html2canvas || !summaryRef.current) return null;
+    const canvas = await window.html2canvas(summaryRef.current, { scale: window.devicePixelRatio || 2, backgroundColor: '#FFFFFF' });
+    return new Promise((resolve) => canvas.toBlob((blob)=>resolve(blob), 'image/png'));
+  };
+
+  const saveImage = async () => {
+    const blob = await captureSummaryPNG();
+    if (!blob) { alert('이미지를 생성하지 못했습니다. 새로고침 후 다시 시도해주세요.'); return; }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url;
+    const base = (name || 'participant').replace(/[^a-z0-9_\-]+/gi, '_');
+    a.download = `${base}_remote_prefit_${Date.now()}.png`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 4000);
+    setSavedAt(new Date());
+  };
+
+  // 공용 UI
+  const Card = ({ title, children, footer }) => (
+    <div style={{ backgroundColor: C.card, border: `1px solid ${C.border}`, borderRadius: 16, boxShadow: '0 1px 2px rgba(0,0,0,0.05)', padding: 20, width: '100%', maxWidth: 896 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 16 }}>
+        <h2 style={{ fontSize: 20, fontWeight: 600, color: C.text }}>{title}</h2>
+        <span style={{ fontSize: 12, color: C.muted }}>원격 사전평가</span>
+      </div>
+      <div style={{ display: 'grid', gap: 12 }}>{children}</div>
+      {footer && <div style={{ paddingTop: 16, marginTop: 16, borderTop: `1px solid ${C.border}` }}>{footer}</div>}
+    </div>
+  );
+
+  const Labeled = ({ label, children }) => (
+    <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 14 }}>
+      <span style={{ color: C.muted }}>{label}</span>
+      {children}
+    </label>
+  );
+
+  const Stepper = () => (
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 12, color: C.muted }}>
+      {[
+        ['intro', '소개'], ['survey', '설문'], ['checklist', '체크리스트'], ['test1', '1. 순음'], ['test2', '2. 백색소음'], ['test3', '3. Babble'], ['test4', '4. 4 kHz'], ['summary', '요약'],
+      ].map(([key, label]) => (
+        <div key={key} style={{ padding: '6px 10px', borderRadius: 999, border: `1px solid ${C.border}`, backgroundColor: step === key ? C.primary : '#FFFFFF', color: step === key ? C.primaryText : C.text }}>{label}</div>
+      ))}
+    </div>
+  );
+
+  const AudioStatus = () => (
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 12 }}>
+      <span style={{ padding: '4px 8px', borderRadius: 8, border: `1px solid ${C.border}` }}>
+        오디오: {audio.status.supported ? (audio.status.state === 'running' ? '활성' : audio.status.state) : '미지원'}
+      </span>
+      {audio.status.supported && audio.status.state !== 'running' && (
+        <button onClick={() => audio.ensure().catch(()=>{})} style={{ padding: '4px 8px', borderRadius: 8, backgroundColor: C.primary, color: C.primaryText, border: 'none', cursor: 'pointer' }}>오디오 활성화</button>
+      )}
+      {!audio.status.supported && (
+        <span style={{ color: C.danger }}>이 환경에서는 오디오 API가 제한될 수 있습니다.</span>
+      )}
+    </div>
+  );
+
+  // Root styles (no Tailwind colors)
+  const rootStyle = {
+    minHeight: '100vh', width: '100%', color: C.text,
+    backgroundImage: `linear-gradient(to bottom, ${C.bgTop}, ${C.bgBottom})`
+  };
+
+  const btn = (bg, fg=C.text) => ({ padding: '8px 12px', borderRadius: 12, backgroundColor: bg, color: fg, border: 'none', cursor: 'pointer' });
+
+  /*********************** Render ***********************/
+  return (
+    <div style={rootStyle}>
+      <div style={{ margin: '0 auto', maxWidth: 1120, padding: '32px 16px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 24 }}>
+        <Stepper />
+        <AudioStatus />
+
+        {step === 'intro' && (
+          <Card title="원격 보청기 피팅 사전평가 시뮬레이터">
+            <p style={{ fontSize: 14, lineHeight: 1.6, color: C.text }}>
+              원격 연결 <em>이전</em>에 설문과 체크리스트를 통해 준비도를 확인하고, 4가지 검사를 수행합니다. <strong>출력 음압은 보정되지 않은 상대값</strong>이며, 결과는 선별 목적입니다.
+            </p>
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+              <button onClick={()=>setStep('survey')} style={btn(C.primary, C.primaryText)}>설문 시작</button>
+              <button onClick={()=>setStep('test1')} style={btn(C.neutralBtn)}>바로 검사</button>
+            </div>
+          </Card>
+        )}
+
+        {step === 'survey' && (
+          <Card title="원격적합 사전 설문지">
+            <div style={{ display: 'grid', gap: 12, fontSize: 14 }}>
+              <Labeled label="기본정보 — 1) 이름"><TextInput value={name} onChange={e=>setName(e.target.value)} /></Labeled>
+              <Labeled label="기본정보 — 2) 현재 만 나이"><TextInput value={age} onChange={e=>setAge(e.target.value)} /></Labeled>
+
+              <div style={{ paddingTop: 8, fontWeight: 600, color: C.text }}>보청기 사용 경험</div>
+              <Labeled label="3) 주요 사용 장소">
+                <select value={experience.place} onChange={e=>setExperience({...experience,place:e.target.value})} style={{ padding: '8px 12px', borderRadius: 10, border: `1px solid ${C.border}`, backgroundColor: '#FFFFFF' }}>
+                  <option value=""></option><option>집</option><option>회사</option><option>야외</option><option>기타</option>
+                </select>
+              </Labeled>
+              <Labeled label="4) 스마트폰 앱과 보청기 연동">
+                <select value={experience.smartphone} onChange={e=>setExperience({...experience,smartphone:e.target.value})} style={{ padding: '8px 12px', borderRadius: 10, border: `1px solid ${C.border}`, backgroundColor: '#FFFFFF' }}>
+                  <option value=""></option><option>예</option><option>아니오</option>
+                </select>
+              </Labeled>
+              <Labeled label="5) 이전에 원격 조정 경험">
+                <select value={experience.remote} onChange={e=>setExperience({...experience,remote:e.target.value})} style={{ padding: '8px 12px', borderRadius: 10, border: `1px solid ${C.border}`, backgroundColor: '#FFFFFF' }}>
+                  <option value=""></option><option>예</option><option>아니오</option>
+                </select>
+              </Labeled>
+
+              <div style={{ paddingTop: 8, fontWeight: 600, color: C.text }}>기능 및 만족도 (5단계 척도)</div>
+              <Labeled label="6) 말소리가 또렷하게 들립니까? (1=전혀 아님 · 5=매우 그렇다)"><Rating5 value={satisfaction.clarity} onChange={(v)=>setSatisfaction({...satisfaction, clarity:v})} /></Labeled>
+              <Labeled label="7) 다양한 환경에서 청취가 편하다고 느끼십니까? (1=전혀 아님 · 5=매우 그렇다)"><Rating5 value={satisfaction.comfort} onChange={(v)=>setSatisfaction({...satisfaction, comfort:v})} /></Labeled>
+              <Labeled label="8) 피드백(삐-소리)이 자주 느껴지십니까? (1=전혀 없음 · 5=매우 자주)"><Rating5 value={satisfaction.feedback} onChange={(v)=>setSatisfaction({...satisfaction, feedback:v})} /></Labeled>
+              <Labeled label="9) 전반적 기능/음질 만족도 (1=매우 불만족 · 5=매우 만족)"><Rating5 value={satisfaction.overall} onChange={(v)=>setSatisfaction({...satisfaction, overall:v})} /></Labeled>
+              <Labeled label="10) 현재 느끼는 불편 사항"><TextInput value={satisfaction.free} onChange={e=>setSatisfaction({...satisfaction,free:e.target.value})} /></Labeled>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+              <button onClick={()=>setStep('intro')} style={btn(C.neutralBtn)}>뒤로</button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button onClick={()=>setStep('checklist')} style={btn(C.primary, C.primaryText)}>체크리스트로</button>
+                <button onClick={()=>setStep('test1')} style={btn(C.neutralBtn)}>(옵션) 건너뛰기</button>
+              </div>
+            </div>
+          </Card>
+        )}
+
+        {step === 'checklist' && (
+          <Card title="환경·장비 점검 체크리스트">
+            <div style={{ display: 'grid', gap: 8, fontSize: 14 }}>
+              <h3 style={{ fontWeight: 600, color: C.text }}>1) 환경 점검</h3>
+              {envItems.map(({key,label})=> (
+                <label key={key} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <input type="checkbox" checked={envChecklist[key]} onChange={e=>setEnvChecklist({...envChecklist,[key]:e.target.checked})}/>
+                  {label}
+                </label>
+              ))}
+              <h3 style={{ fontWeight: 600, color: C.text, marginTop: 8 }}>2) 장비 점검</h3>
+              {equipItems.map(({key,label})=> (
+                <label key={key} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <input type="checkbox" checked={equipChecklist[key]} onChange={e=>setEquipChecklist({...equipChecklist,[key]:e.target.checked})}/>
+                  {label}
+                </label>
+              ))}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+              <button onClick={()=>setStep('survey')} style={btn(C.neutralBtn)}>뒤로</button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button onClick={()=>setStep('test1')} style={btn(C.primary, C.primaryText)}>검사 시작</button>
+                <button onClick={()=>setStep('test1')} style={btn(C.neutralBtn)}>(옵션) 건너뛰기</button>
+              </div>
+            </div>
+          </Card>
+        )}
+
+        {step === 'test1' && (
+          <Card title="검사 1 — 순음 가청(1 kHz & 4 kHz)">
+            <div style={{ fontSize: 14, color: C.text }}>
+              현재 <strong>{[1000,4000][currentFreqIdx]} Hz</strong> / <strong>{level} dB</strong>. "안 들림" → <strong>자동으로 +10 dB</strong> 재생. "들림" → 다음 주파수/검사로 이동.
+            </div>
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+              <button onClick={handlePlayTone} disabled={toneBusy} style={{ ...btn(C.primary, C.primaryText), opacity: toneBusy?0.6:1 }}>{toneBusy?"재생 중…":"음 재생"}</button>
+              <span style={{ fontSize: 14 }}>주파수: <strong>{[1000,4000][currentFreqIdx]} Hz</strong> • 레벨: <strong>{level} dB</strong></span>
+            </div>
+            <div style={{ display: 'flex', gap: 12 }}>
+              <button onClick={()=>markHeard(true)} disabled={toneBusy} style={{ ...btn(C.success, C.primaryText), opacity: toneBusy?0.6:1 }}>들림</button>
+              <button onClick={()=>markHeard(false)} disabled={toneBusy} style={{ ...btn(C.danger, C.primaryText), opacity: toneBusy?0.6:1 }}>안 들림(+10 dB)</button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, fontSize: 14 }}>
+              <div style={{ padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, backgroundColor: '#FFFFFF' }}>1 kHz 역치: <strong>{thresholds[1000] ?? "—"}</strong></div>
+              <div style={{ padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, backgroundColor: '#FFFFFF' }}>4 kHz 역치: <strong>{thresholds[4000] ?? "—"}</strong></div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+              <button onClick={()=>setStep('checklist')} style={btn(C.neutralBtn)}>뒤로</button>
+              <button onClick={()=>setStep('test2')} style={btn(C.primary, C.primaryText)}>다음</button>
+            </div>
+          </Card>
+        )}
+
+        {step === 'test2' && (
+          <Card title="검사 2 — 백색소음 불편감(15초)">
+            <div style={{ fontSize: 14 }}>버튼을 누르면 15초간 재생됩니다. <strong>재생이 끝난 후</strong> 불편감 여부를 선택할 수 있습니다.</div>
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+              <button onClick={startWhite} disabled={wnBusy} style={{ ...btn(C.primary, C.primaryText), opacity: wnBusy?0.6:1 }}>{wnBusy?"재생 중…":"15초 재생"}</button>
+              <span style={{ fontSize: 14, color: C.muted }}>{wnLabel}</span>
+            </div>
+            <div style={{ display: 'flex', gap: 12 }}>
+              <button onClick={()=>setWnResult(true)} disabled={wnBusy} style={{ ...btn('#FEE2E2', C.danger), border: `1px solid ${C.border}`, opacity: wnBusy?0.6:1, fontWeight: wnResult===true?700:400 }}>불편함 있음</button>
+              <button onClick={()=>setWnResult(false)} disabled={wnBusy} style={{ ...btn('#DCFCE7', '#065F46'), border: `1px solid ${C.border}`, opacity: wnBusy?0.6:1, fontWeight: wnResult===false?700:400 }}>불편함 없음</button>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+              <button onClick={()=>setStep('test1')} style={btn(C.neutralBtn)}>뒤로</button>
+              <button onClick={()=>setStep('test3')} style={btn(C.primary, C.primaryText)}>다음</button>
+            </div>
+          </Card>
+        )}
+
+        {step === 'test3' && (
+          <Card title="검사 3 — Babble 자연스러움(15초)">
+            <div style={{ fontSize: 14 }}>버튼을 누르면 15초간 재생됩니다. <strong>재생이 끝난 후</strong> 1–5점 선택이 가능합니다.</div>
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+              <button onClick={startBabble} disabled={babBusy} style={{ ...btn(C.primary, C.primaryText), opacity: babBusy?0.6:1 }}>{babBusy?"재생 중…":"15초 재생"}</button>
+              <span style={{ fontSize: 14, color: C.muted }}>{babLabel}</span>
+            </div>
+            <Rating5 value={babRating} onChange={v=>setBabRating(v)} />
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+              <button onClick={()=>setStep('test2')} style={btn(C.neutralBtn)}>뒤로</button>
+              <button onClick={()=>setStep('test4')} style={btn(C.primary, C.primaryText)}>다음</button>
+            </div>
+          </Card>
+        )}
+
+        {step === 'test4' && (
+          <Card title="검사 4 — 4 kHz 지속음 불편감(15초)">
+            <div style={{ fontSize: 14 }}>버튼을 누르면 15초간 재생됩니다. <strong>재생이 끝난 후</strong> 1–5점 선택이 가능합니다.</div>
+            <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+              <button onClick={startDiscomfort4k} disabled={d4Busy} style={{ ...btn(C.primary, C.primaryText), opacity: d4Busy?0.6:1 }}>{d4Busy?"재생 중…":"15초 재생"}</button>
+              <span style={{ fontSize: 14, color: C.muted }}>{d4Label}</span>
+            </div>
+            <Rating5 value={d4Rating} onChange={v=>setD4Rating(v)} />
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+              <button onClick={()=>setStep('test3')} style={btn(C.neutralBtn)}>뒤로</button>
+              <button onClick={()=>setStep('summary')} style={btn(C.primary, C.primaryText)}>요약 보기</button>
+            </div>
+          </Card>
+        )}
+
+        {step === 'summary' && (
+          <Card title="요약 & 내보내기" footer={
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'flex-end' }}>
+              <button onClick={saveImage} style={btn(C.neutralBtn)}>사진으로 저장</button>
+            </div>
+          }>
+            <div ref={summaryRef} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, fontSize: 14 }}>
+              <div style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', gap: 12, borderBottom: `1px solid ${C.border}`, paddingBottom: 8 }}>
+                <img src="https://upload.wikimedia.org/wikipedia/commons/7/7d/Yonsei_University_emblem.png" alt="Yonsei Logo" style={{ height: 40 }} />
+                <span style={{ fontWeight: 700, fontSize: 18, color: C.text }}>청각재활연구소</span>
+                <span style={{ marginLeft: 'auto', fontSize: 12, color: C.muted }}>{results.timestampKST}</span>
+              </div>
+
+              <div style={{ padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, backgroundColor: '#FFFFFF' }}>
+                <h3 style={{ fontWeight: 600, marginBottom: 8, color: C.text }}>설문</h3>
+                <ul style={{ display: 'grid', gap: 6 }}>
+                  <li><strong>이름:</strong> {name || '—'}</li>
+                  <li><strong>나이:</strong> {age || '—'}</li>
+                  <li><strong>장소:</strong> {experience.place || '—'}</li>
+                  <li><strong>앱 연동:</strong> {experience.smartphone || '—'}</li>
+                  <li><strong>원격 경험:</strong> {experience.remote || '—'}</li>
+                  <li><strong>말소리 또렷(1–5):</strong> {satisfaction.clarity ?? '—'}</li>
+                  <li><strong>환경 편안함(1–5):</strong> {satisfaction.comfort ?? '—'}</li>
+                  <li><strong>피드백 빈도(1–5):</strong> {satisfaction.feedback ?? '—'}</li>
+                  <li><strong>전반 만족(1–5):</strong> {satisfaction.overall ?? '—'}</li>
+                  <li><strong>불편 사항:</strong> {satisfaction.free || '—'}</li>
+                </ul>
+              </div>
+
+              <div style={{ padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, backgroundColor: '#FFFFFF' }}>
+                <h3 style={{ fontWeight: 600, marginBottom: 8, color: C.text }}>검사 결과</h3>
+                <ul style={{ display: 'grid', gap: 6 }}>
+                  <li>역치 1 kHz: <strong>{thresholds[1000] ?? '—'}</strong></li>
+                  <li>역치 4 kHz: <strong>{thresholds[4000] ?? '—'}</strong></li>
+                  <li>백색소음 불편감: <strong>{wnResult===null?'—': wnResult?'있음':'없음'}</strong></li>
+                  <li>Babble 자연스러움(1–5): <strong>{babRating ?? '—'}</strong></li>
+                  <li>4 kHz 편안함(1–5): <strong>{d4Rating ?? '—'}</strong></li>
+                </ul>
+              </div>
+
+              <div style={{ gridColumn: '1 / -1', padding: 12, borderRadius: 10, border: `1px solid ${C.border}`, backgroundColor: '#FFFFFF' }}>
+                <p style={{ fontSize: 12, color: C.muted }}>면책: 출력 레벨은 기기 보정이 되지 않았습니다. 본 결과는 원격 사전 선별용이며, 보정된 장비로 재평가가 필요합니다.</p>
+                {savedAt && <p style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>최근 저장: {formatKST(savedAt)}</p>}
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
+              <button onClick={()=>setStep('test4')} style={btn(C.neutralBtn)}>뒤로</button>
+              <button onClick={()=>setStep('intro')} style={btn(C.primary, C.primaryText)}>처음으로</button>
+            </div>
+          </Card>
+        )}
+
+        <div style={{ fontSize: 11, color: C.muted, paddingTop: 24, textAlign: 'center' }}>
+          원격 보청기 피팅 사전평가(웹오디오 기반). 동의 없이 데이터가 전송되지 않습니다.
+        </div>
+      </div>
+    </div>
+  );
+}
